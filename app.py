@@ -7,11 +7,18 @@ import os
 import glob
 
 DB_FILE = "chess_tournament_registry.csv"
+MAX_PLAYERS = 64
 
-# Initialize Local CSV database
+# Initialize Local CSV database with Image Path column
 if not os.path.exists(DB_FILE):
-    df = pd.DataFrame(columns=["Timestamp", "Full Name", "Email", "Elo Rating", "Face Registered"])
+    df = pd.DataFrame(columns=["Timestamp", "Full Name", "Email", "Elo Rating", "Face Registered", "Image Path"])
     df.to_csv(DB_FILE, index=False)
+else:
+    # Backwards compatibility check: ensure 'Image Path' column exists in existing CSV
+    df = pd.read_csv(DB_FILE)
+    if "Image Path" not in df.columns:
+        df["Image Path"] = ""
+        df.to_csv(DB_FILE, index=False)
 
 # Initialize OpenCV Face Detector
 cascade_path = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
@@ -58,7 +65,12 @@ def check_if_already_registered(new_face_gray):
 # --- Streamlit Layout & UI ---
 st.set_page_config(page_title="Chess Tournament Registration", layout="wide")
 st.title("♟️ Chess Tournament - Face Registration App")
-st.write("Fill out your details and use your camera to register your face for the upcoming local tournament.")
+
+# Display current registration count and progress bar
+registered_df = get_registered_players()
+num_registered = len(registered_df)
+st.write(f"Fill out your details and use your camera to register your face for the upcoming local tournament. **Current registration: {num_registered}/{MAX_PLAYERS} spots filled.**")
+st.progress(min(num_registered / MAX_PLAYERS, 1.0))
 
 col1, col2 = st.columns(2)
 
@@ -75,9 +87,12 @@ with col1:
 
 with col2:
     st.header("Step 3: Registration Status")
-    
+
     if register_clicked:
-        if not name or not email:
+        df = pd.read_csv(DB_FILE)
+        if len(df) >= MAX_PLAYERS:
+            st.error(f"🚨 Registration is Full! The tournament has reached its maximum capacity of {MAX_PLAYERS} players.")
+        elif not name or not email:
             st.error("Error: Name and Email are required!")
         elif camera_image is None:
             st.error("Error: Please capture your photo first!")
@@ -99,7 +114,6 @@ with col2:
 
                 duplicate_player_email = check_if_already_registered(captured_face_region)
                 if duplicate_player_email:
-                    df = pd.read_csv(DB_FILE)
                     matched_row = df[df["Email"] == duplicate_player_email]
                     matched_name = matched_row["Full Name"].values[0] if not matched_row.empty else "Unknown Player"
 
@@ -112,28 +126,33 @@ with col2:
                     annotated_image = rgb_image.copy()
                     cv2.rectangle(annotated_image, (x, y), (x+w, y+h), (0, 255, 0), 3)
 
-                    df = pd.read_csv(DB_FILE)
                     if email in df["Email"].values:
                         st.error(f"Error: Player with email {email} is already registered!")
                     else:
-                        # Save database record
+                        # Create destination directory
+                        os.makedirs("registered_faces", exist_ok=True)
+                        safe_name = "".join([c for c in name if c.isalpha() or c.isdigit()]).rstrip()
+                        image_filename = f"registered_faces/{safe_name}_{email}.jpg"
+
+                        # Save image locally
+                        cv2.imwrite(image_filename, cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+
+                        # Save database record including the local file path
                         new_record = {
                             "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                             "Full Name": name,
                             "Email": email,
                             "Elo Rating": elo,
-                            "Face Registered": "Yes (Verified)"
+                            "Face Registered": "Yes (Verified)",
+                            "Image Path": image_filename
                         }
                         df = pd.concat([df, pd.DataFrame([new_record])], ignore_index=True)
                         df.to_csv(DB_FILE, index=False)
 
-                        # Save image local
-                        os.makedirs("registered_faces", exist_ok=True)
-                        safe_name = "".join([c for c in name if c.isalpha() or c.isdigit()]).rstrip()
-                        cv2.imwrite(f"registered_faces/{safe_name}_{email}.jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
-
                         st.success(f"🎉 Success! {name} has been successfully registered!")
                         st.image(annotated_image, caption="Registration Successful")
+                        # Force rerun to update player counts and tables
+                        st.rerun()
 
     st.subheader("🛠️ Admin Options")
     delete_email = st.text_input("Enter Email to Delete")
@@ -149,16 +168,35 @@ with col2:
             else:
                 player_row = df[df["Email"] == delete_email]
                 p_name = player_row["Full Name"].values[0]
-                safe_name = "".join([c for c in p_name if c.isalpha() or c.isdigit()]).rstrip()
 
-                face_path = f"registered_faces/{safe_name}_{delete_email}.jpg"
-                if os.path.exists(face_path):
-                    os.remove(face_path)
+                # Delete image if its path is stored or falls back to traditional schema
+                saved_path = player_row["Image Path"].values[0] if "Image Path" in player_row.columns else None
+                if pd.isna(saved_path) or not saved_path:
+                    safe_name = "".join([c for c in p_name if c.isalpha() or c.isdigit()]).rstrip()
+                    saved_path = f"registered_faces/{safe_name}_{delete_email}.jpg"
+
+                if os.path.exists(str(saved_path)):
+                    os.remove(str(saved_path))
 
                 df = df[df["Email"] != delete_email]
                 df.to_csv(DB_FILE, index=False)
                 st.info(f"Successfully deleted player '{p_name}' from registry.")
+                st.rerun()
 
 st.markdown("---")
-st.header("🏆 Current Registered Players")
-st.dataframe(get_registered_players(), use_container_width=True)
+col_title, col_download = st.columns([4, 1])
+with col_title:
+    st.header("🏆 Current Registered Players")
+with col_download:
+    # Allow downloading registry database file
+    players_data = get_registered_players()
+    csv_data = players_data.to_csv(index=False).encode('utf-8')
+    st.download_button(
+        label="📥 Download Player List (CSV)",
+        data=csv_data,
+        file_name="chess_tournament_players.csv",
+        mime="text/csv",
+        use_container_width=True
+    )
+
+st.dataframe(players_data, use_container_width=True)
